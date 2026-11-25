@@ -256,6 +256,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
             eef_images = []
             sent_actions, image_hashes, raw_hashes, state_hashes = [], [], [], []
             qpos_log, qvel_log = [], []
+            eef_pos_log, eef_quat_log, gripper_log = [], [], []   # where the gripper is, as the policy saw it
             # keep_frames = (task_id, episode_idx) in save_frames
             # raw_frames, model_frames = [], []
             if cfg.task_suite_name == "libero_spatial":
@@ -324,6 +325,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         [env.sim.data.qpos, env.sim.data.qvel]).tobytes()).hexdigest())
                     qpos_log.append(np.array(env.sim.data.qpos))
                     qvel_log.append(np.array(env.sim.data.qvel))
+                    eef_pos_log.append(np.array(obs["robot0_eef_pos"]))
+                    eef_quat_log.append(np.array(obs["robot0_eef_quat"]))
+                    gripper_log.append(np.array(obs["robot0_gripper_qpos"]))
                     # if keep_frames:
                     #     raw_frames.append(np.array(obs["agentview_image"]))
                     #     model_frames.append(np.array(img))
@@ -388,7 +392,10 @@ def eval_libero(cfg: GenerateConfig) -> None:
             np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}.npz"),
                                 actions=actions_arr, image_sha1=np.array(image_hashes),
                                 raw_image_sha1=np.array(raw_hashes), state_sha1=np.array(state_hashes),
-                                qpos=np.array(qpos_log), qvel=np.array(qvel_log))
+                                qpos=np.array(qpos_log), qvel=np.array(qvel_log),
+                                eef_pos=np.array(eef_pos_log).reshape(-1, 3),        # x, y, z (m), world frame
+                                eef_quat=np.array(eef_quat_log).reshape(-1, 4),      # orientation (x, y, z, w)
+                                gripper_qpos=np.array(gripper_log).reshape(-1, 2))   # the two finger joints
             # if keep_frames:
             #     np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}_frames.npz"),
             #                         raw=np.array(raw_frames, dtype=np.uint8), model_in=np.array(model_frames, dtype=np.uint8))
