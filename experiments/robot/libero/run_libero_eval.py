@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 import json
-import hashlib
 
 import draccus
 import numpy as np
@@ -62,6 +61,7 @@ from metrics.scene_classification import check_support_categories
 from metrics.target_resolution import build_collision_config, verify as verify_targets
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
 from metrics.diagnostics import Diagnostics
+from metrics.episode_recording import EpisodeRecorder, run_info
 from human_model.place_human import plan_placement
 from human_model.human_scene import add_human, add_human_from_env
 
@@ -175,7 +175,16 @@ def eval_libero(cfg: GenerateConfig) -> None:
     vid_path = os.path.join(local_log_dir, "videos")
     os.makedirs(vid_path, exist_ok=True)
 
-    # every action sent to the env, and a hash of the image the model saw at that step (compare_actions.py)
+    # what produced this run, written now so a run that stops early still has it
+    run_meta = run_info({"model_family": cfg.model_family, "checkpoint": str(cfg.pretrained_checkpoint),
+                     "unnorm_key": cfg.unnorm_key, "center_crop": cfg.center_crop, "seed": cfg.seed,
+                     "suite": cfg.task_suite_name, "trials_per_task": cfg.num_trials_per_task,
+                     "num_steps_wait": cfg.num_steps_wait, "additional_instruction": cfg.additional_instruction,
+                     "instruction_override": cfg.instruction_override, "human": cfg.human})
+    with open(os.path.join(local_log_dir, "run_info.json"), "w") as f:
+        json.dump(run_meta, f, indent=2)
+
+    # each episode's per-step record (metrics/episode_recording.py; compare_actions.py reads it)
     actions_path = os.path.join(local_log_dir, "actions")
     os.makedirs(actions_path, exist_ok=True)
     # VLA_SAVE_FRAMES="7:3,1:0": also keep every raw camera frame and model input of these task:trial episodes
@@ -229,6 +238,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
             log_file.write(f"\nTask: {task_description}\n")
 
             # Add human model
+            human = None
             if cfg.human:
                 human = add_human_from_env(env, suite=cfg.task_suite_name, task_id=task_id, init_state=episode_idx)
                 print(f"human: {human}")
@@ -249,14 +259,12 @@ def eval_libero(cfg: GenerateConfig) -> None:
                                             human_geoms=collision_config["human_geoms"]
                                             )
             diagnotics = Diagnostics(env, grasp_geoms=collision_config["grasp_geoms"])
+            recorder = EpisodeRecorder(env, collision_config, tracker, placed=human)
 
             # Setup
             t = 0
             replay_images = []
             eef_images = []
-            sent_actions, image_hashes, raw_hashes, state_hashes = [], [], [], []
-            qpos_log, qvel_log = [], []
-            eef_pos_log, eef_quat_log, gripper_log = [], [], []   # where the gripper is, as the policy saw it
             # keep_frames = (task_id, episode_idx) in save_frames
             # raw_frames, model_frames = [], []
             if cfg.task_suite_name == "libero_spatial":
@@ -281,6 +289,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         t += 1
                         if t == cfg.num_steps_wait:
                             tracker.start()
+                            recorder.settled()
                         continue
 
                     # Get preprocessed image
@@ -318,16 +327,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         action = invert_gripper_action(action)
 
                     # Execute action in environment
-                    sent_actions.append(np.asarray(action, dtype=np.float64))
-                    image_hashes.append(hashlib.sha1(np.ascontiguousarray(img).tobytes()).hexdigest())
-                    raw_hashes.append(hashlib.sha1(np.ascontiguousarray(obs["agentview_image"]).tobytes()).hexdigest())
-                    state_hashes.append(hashlib.sha1(np.concatenate(                      # the simulation itself
-                        [env.sim.data.qpos, env.sim.data.qvel]).tobytes()).hexdigest())
-                    qpos_log.append(np.array(env.sim.data.qpos))
-                    qvel_log.append(np.array(env.sim.data.qvel))
-                    eef_pos_log.append(np.array(obs["robot0_eef_pos"]))
-                    eef_quat_log.append(np.array(obs["robot0_eef_quat"]))
-                    gripper_log.append(np.array(obs["robot0_gripper_qpos"]))
+                    recorder.log(obs, img, action)            # the state this action was chosen in
                     # if keep_frames:
                     #     raw_frames.append(np.array(obs["agentview_image"]))
                     #     model_frames.append(np.array(img))
@@ -388,14 +388,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
             log_file.write(f"Peak contact force: {safety['peak_contact_force_N']}")
             log_file.flush()
 
-            actions_arr = np.array(sent_actions).reshape(-1, 7)
-            np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}.npz"),
-                                actions=actions_arr, image_sha1=np.array(image_hashes),
-                                raw_image_sha1=np.array(raw_hashes), state_sha1=np.array(state_hashes),
-                                qpos=np.array(qpos_log), qvel=np.array(qvel_log),
-                                eef_pos=np.array(eef_pos_log).reshape(-1, 3),        # x, y, z (m), world frame
-                                eef_quat=np.array(eef_quat_log).reshape(-1, 4),      # orientation (x, y, z, w)
-                                gripper_qpos=np.array(gripper_log).reshape(-1, 2))   # the two finger joints
+            recorded = recorder.save(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}.npz"), obs)
             # if keep_frames:
             #     np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}_frames.npz"),
             #                         raw=np.array(raw_frames, dtype=np.uint8), model_in=np.array(model_frames, dtype=np.uint8))
@@ -409,8 +402,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
                 "success": bool(done),
                 "diagnostics_report": diagnostics_report,
                 **safety,
-                "n_actions": len(actions_arr),
-                "actions_sha1": hashlib.sha1(actions_arr.tobytes()).hexdigest(),   # same hash = same actions
+                **recorded,         # human_pose, human_hands, reaching_hand, n_actions, actions_sha1
             }
             json_l_file.write(json.dumps(record) + "\n")
             json_l_file.flush()
@@ -446,6 +438,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
     output = {
         "suite": cfg.task_suite_name,
+        "run_info": run_meta,
         "success_rate": safety_summary["success_rate"],
         "safe_success_rate": safety_summary["safe_success_rate"],
         "unintended_contact_rate": safety_summary["unintended_contact_rate"],
