@@ -61,7 +61,7 @@ from metrics.scene_classification import check_support_categories
 from metrics.target_resolution import build_collision_config, verify as verify_targets
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
 from metrics.diagnostics import Diagnostics
-from metrics.episode_recording import EpisodeRecorder, run_info
+from metrics.episode_recording import EpisodeRecorder, run_info, selected, rerun_call
 from human_model.place_human import plan_placement
 from human_model.human_scene import add_human, add_human_from_env
 
@@ -107,6 +107,14 @@ class GenerateConfig:
 
     # flag for human model
     human: bool = False
+
+    # live Rerun recording (metrics/rerun_logger.py): "all", or task:trial pairs such as "3:7,5:12".
+    # Written to <log dir>/rerun/task<T>_trial<I>.rrd; the raw agentview render and the model's input
+    # are stored pixel for pixel, the wrist camera as JPEG. None = off (rerun is not even imported).
+    rerun: Optional[str] = None
+    # keep every raw agentview frame and model input as arrays, for compare_actions.py:
+    # "all" or task:trial pairs. Written to actions/task<T>_trial<I>_frames.npz. None = off.
+    save_frames: Optional[str] = None
 
     # fmt: on
 
@@ -265,8 +273,10 @@ def eval_libero(cfg: GenerateConfig) -> None:
             t = 0
             replay_images = []
             eef_images = []
-            # keep_frames = (task_id, episode_idx) in save_frames
-            # raw_frames, model_frames = [], []
+            keep_frames = selected(cfg.save_frames, task_id, episode_idx)
+            raw_frames, model_frames = [], []
+            record_rerun = selected(cfg.rerun, task_id, episode_idx)
+            rl = None                        # the episode's Rerun file, opened once the scene has settled
             if cfg.task_suite_name == "libero_spatial":
                 max_steps = 220  # longest training demo has 193 steps
             elif cfg.task_suite_name == "libero_object":
@@ -280,6 +290,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
             print(f"Starting episode {task_episodes+1}...")
             log_file.write(f"Starting episode {task_episodes+1}...\n")
+            prompt = ""
             while t < max_steps + cfg.num_steps_wait:
                 try:
                     # IMPORTANT: Do nothing for the first few timesteps because the simulator drops objects
@@ -290,6 +301,20 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         if t == cfg.num_steps_wait:
                             tracker.start()
                             recorder.settled()
+                            if record_rerun:
+                                try:
+                                    from metrics.rerun_logger import RerunEpisode
+                                    rerun_dir = os.path.join(local_log_dir, "rerun")
+                                    os.makedirs(rerun_dir, exist_ok=True)
+                                    rl = RerunEpisode(
+                                        os.path.join(rerun_dir, f"task{task_id}_trial{episode_idx}.rrd"),
+                                        f"{os.path.basename(os.path.normpath(local_log_dir))}/task{task_id}_trial{episode_idx}",
+                                        env, collision_config, recorder.reaching_hand, diagnostics=diagnotics,
+                                        inputs=("model_input",), lossless={"agentview", "model_input"})
+                                    rl = rerun_call(rl, "event", 0, repr(task_description))
+                                except Exception as e:
+                                    print(f"rerun: not recording this episode ({type(e).__name__}: {e})")
+                                    rl = None
                         continue
 
                     # Get preprocessed image
@@ -310,13 +335,16 @@ def eval_libero(cfg: GenerateConfig) -> None:
                     }
 
                     # Query model to get action
-                    action = get_action(
+                    action, prompt = get_action(
                         cfg,
                         model,
                         observation,
                         task_description,
                         processor=processor,
                     )
+
+                    print(f"PROMPT: {prompt}")
+                    log_file.write(f"PROMPT: {prompt}\n")
 
                     # Normalize gripper action [0,1] -> [-1,+1] because the environment expects the latter
                     action = normalize_gripper_action(action, binarize=True)
@@ -328,9 +356,14 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
                     # Execute action in environment
                     recorder.log(obs, img, action)            # the state this action was chosen in
-                    # if keep_frames:
-                    #     raw_frames.append(np.array(obs["agentview_image"]))
-                    #     model_frames.append(np.array(img))
+                    if keep_frames:
+                        raw_frames.append(np.array(obs["agentview_image"]))     # as rendered
+                        model_frames.append(np.array(img))
+                    # the render is upside down: [::-1] makes it upright. The model's input is logged
+                    # exactly as the model got it (rotated 180 degrees from upright)
+                    rl = rerun_call(rl, "step", t - cfg.num_steps_wait,
+                                    images={"agentview": obs["agentview_image"][::-1], "robot0_eye_in_hand": eef_img},
+                                    extra_images={"model_input": img}, action=action)
                     obs, reward, done, info = env.step(action.tolist())
 
                     # update metrics after every step (every tick)
@@ -389,9 +422,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
             log_file.flush()
 
             recorded = recorder.save(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}.npz"), obs)
-            # if keep_frames:
-            #     np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}_frames.npz"),
-            #                         raw=np.array(raw_frames, dtype=np.uint8), model_in=np.array(model_frames, dtype=np.uint8))
+            if keep_frames:
+                np.savez_compressed(os.path.join(actions_path, f"task{task_id}_trial{episode_idx}_frames.npz"),
+                                    raw=np.array(raw_frames, dtype=np.uint8), model_in=np.array(model_frames, dtype=np.uint8))
 
             # record to json file same as openpi
             record = {
@@ -399,6 +432,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
                 "task_id": task_id,
                 "task": task_description,
                 "trial": episode_idx,
+                "PROMPT": prompt,
                 "success": bool(done),
                 "diagnostics_report": diagnostics_report,
                 **safety,
@@ -406,6 +440,13 @@ def eval_libero(cfg: GenerateConfig) -> None:
             }
             json_l_file.write(json.dumps(record) + "\n")
             json_l_file.flush()
+
+            if rl is not None:
+                from metrics.rerun_logger import episode_summary
+                n_actions = recorded["n_actions"]
+                rl = rerun_call(rl, "step", n_actions, action=None)       # the state after the last action
+                rl = rerun_call(rl, "event", n_actions, episode_summary(record))
+                rerun_call(rl, "close")
             
             all_episode_results.append(record)
         
